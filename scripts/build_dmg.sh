@@ -60,6 +60,9 @@ if [[ -f "${ICON_SOURCE}" ]]; then
     /usr/libexec/PlistBuddy -c "Set :CFBundleIconFile AppIcon" "${APP_DIR}/Contents/Info.plist"
 fi
 
+# Seal the finished bundle after adding the framework search path and resources.
+codesign --force --sign - "${APP_DIR}"
+codesign --verify --deep --strict "${APP_DIR}"
 /usr/bin/touch "${APP_DIR}"
 
 echo "[5/5] Creating DMG..."

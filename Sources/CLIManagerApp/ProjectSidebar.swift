@@ -67,7 +67,7 @@ struct ProjectSidebar: View {
                         searching = false
                     }
                 }
-            List(selection: Binding(get: { selection }, set: select)) {
+            List(selection: Binding(get: { selection }, set: { select($0) })) {
                 ForEach(sections) { section in
                     Section(isExpanded: expanded(section.id)) {
                         ForEach(section.projects) { project in
