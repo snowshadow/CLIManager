@@ -1,50 +1,64 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-skill_dir="$(cd "$script_dir/.." && pwd)"
-
-resolve_package_path() {
-  if [[ -n "${CLIMANAGER_PACKAGE_PATH:-}" ]]; then
-    printf '%s\n' "$CLIMANAGER_PACKAGE_PATH"
-    return 0
-  fi
-
-  local candidate="$skill_dir"
-  while [[ "$candidate" != "/" ]]; do
-    if [[ -f "$candidate/Package.swift" && -d "$candidate/Sources/CLIManagerCLI" ]]; then
-      printf '%s\n' "$candidate"
-      return 0
-    fi
-    candidate="$(cd "$candidate/.." && pwd)"
-  done
-
-  return 1
-}
-
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
   cat <<'EOF'
 Usage:
-  register_project.sh --path /absolute/project/path [--name "Project"] [--command "swift run"] [--dry-run]
+  register_project.sh --path /absolute/project/path [--name NAME] [--command COMMAND]
+                      [--port PORT]... [--url URL] [--group NAME] [--dry-run]
+  register_project.sh group list
+  register_project.sh group create NAME [PROJECT ...] [--dry-run]
+  register_project.sh group move NAME PROJECT... [--dry-run]
+  register_project.sh group ungroup PROJECT... [--dry-run]
+  register_project.sh group rename NAME NEW_NAME [--dry-run]
+  register_project.sh group remove NAME [--dry-run]
 
-Environment:
-  CLIMANAGER_PACKAGE_PATH   Absolute path to the CLIManager package root
+Use project UUIDs or unique project names. Override discovery with
+CLIMANAGER_CLI_PATH (executable) or CLIMANAGER_PACKAGE_PATH (checkout).
 EOF
   exit 0
 fi
 
-package_path="$(resolve_package_path || true)"
+# Keep existing import invocations working and pass group arguments verbatim.
+if [[ "${1:-}" != "group" ]]; then
+  set -- import "$@"
+fi
+
+if [[ -n "${CLIMANAGER_CLI_PATH:-}" ]]; then
+  exec "$CLIMANAGER_CLI_PATH" "$@"
+fi
+
+is_package() {
+  [[ -f "$1/Package.swift" && -d "$1/Sources/CLIManagerCLI" ]]
+}
+
+find_package() {
+  local candidate root
+  for candidate in "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" "$PWD"; do
+    while [[ "$candidate" != "/" ]]; do
+      if is_package "$candidate"; then printf '%s\n' "$candidate"; return; fi
+      candidate="$(dirname "$candidate")"
+    done
+  done
+  for root in "$HOME/Dev" "$HOME/Developer" "$HOME/Projects" "$HOME/src" "$HOME/code"; do
+    for candidate in "$root/cli_manager" "$root/CLIManager" "$root/climanager" "$root/cli-manager"; do
+      if is_package "$candidate"; then printf '%s\n' "$candidate"; return; fi
+    done
+  done
+}
+
+package_path="${CLIMANAGER_PACKAGE_PATH:-}"
 if [[ -z "$package_path" ]]; then
-  echo "Could not locate the CLIManager package. Set CLIMANAGER_PACKAGE_PATH to the repo root." >&2
+  if command -v climanager >/dev/null; then exec climanager "$@"; fi
+  for app in "$HOME/Applications"/{CLIManagerApp,CLIManager}.app /Applications/{CLIManagerApp,CLIManager}.app; do
+    cli="$app/Contents/MacOS/CLIManagerCLI"
+    if [[ -x "$cli" ]]; then exec "$cli" "$@"; fi
+  done
+  package_path="$(find_package)"
+fi
+if [[ -z "$package_path" ]] || ! is_package "$package_path"; then
+  echo "Cannot find CLIManager. Set CLIMANAGER_CLI_PATH or CLIMANAGER_PACKAGE_PATH." >&2
   exit 1
 fi
 
-binary_path="$package_path/.build/debug/CLIManagerCLI"
-if [[ -x "$binary_path" ]]; then
-  exec "$binary_path" import "$@"
-fi
-
-export SWIFT_MODULECACHE_PATH="${SWIFT_MODULECACHE_PATH:-/tmp/cli_manager_swift_module_cache}"
-export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-/tmp/cli_manager_clang_module_cache}"
-
-exec swift run --package-path "$package_path" CLIManagerCLI import "$@"
+exec swift run --package-path "$package_path" CLIManagerCLI "$@"

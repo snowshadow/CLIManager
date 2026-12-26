@@ -5,6 +5,7 @@ public struct Project: Codable, Identifiable, Equatable, Sendable {
     public var name: String
     public var path: String
     public var startCommand: String
+    public var network: ProjectNetwork?
     public let createdAt: Date
     public var updatedAt: Date
 
@@ -13,6 +14,7 @@ public struct Project: Codable, Identifiable, Equatable, Sendable {
         name: String,
         path: String,
         startCommand: String,
+        network: ProjectNetwork? = nil,
         createdAt: Date = Date(),
         updatedAt: Date = Date()
     ) {
@@ -20,6 +22,7 @@ public struct Project: Codable, Identifiable, Equatable, Sendable {
         self.name = name
         self.path = path
         self.startCommand = startCommand
+        self.network = network
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
@@ -41,6 +44,12 @@ public struct RuntimeState: Codable, Equatable, Sendable {
     public var lastError: String?
     public var startedExternally: Bool
     public var ownedByCLIManager: Bool
+    // Live sockets must be rediscovered after a relaunch.
+    public var listeningPorts: [Int] = []
+
+    private enum CodingKeys: String, CodingKey {
+        case projectId, status, pid, startedAt, exitCode, lastError, startedExternally, ownedByCLIManager
+    }
 
     public init(
         projectId: UUID,

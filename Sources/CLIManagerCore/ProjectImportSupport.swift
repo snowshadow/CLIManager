@@ -10,11 +10,13 @@ public struct ProjectImportResult: Codable, Sendable {
     public let action: ProjectImportAction
     public let project: Project
     public let projectsFile: String
+    public let group: String?
 
-    public init(action: ProjectImportAction, project: Project, projectsFile: String) {
+    public init(action: ProjectImportAction, project: Project, projectsFile: String, group: String? = nil) {
         self.action = action
         self.project = project
         self.projectsFile = projectsFile
+        self.group = group
     }
 }
 

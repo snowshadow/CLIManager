@@ -3,7 +3,7 @@ set -euo pipefail
 
 APP_NAME="CLIManagerApp"
 BUNDLE_ID="local.alfred.CLIManagerApp"
-MIN_MACOS="13.0"
+MIN_MACOS="14.0"
 VERSION="${VERSION:-$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || echo '1.0.0')}"
 INSTALL_DIR="${HOME}/Applications"
 APP_DIR="${INSTALL_DIR}/${APP_NAME}.app"

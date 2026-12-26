@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 public protocol ProjectRepository {
     func loadProjects() throws -> [Project]
@@ -34,11 +35,22 @@ public struct AppPaths: Sendable {
     public let root: URL
 
     public var projectsFile: URL { root.appendingPathComponent("projects.json") }
+    package var groupsFile: URL { root.appendingPathComponent("groups.json") }
     public var runtimeStateFile: URL { root.appendingPathComponent("runtime_state.json") }
     public var logsDirectory: URL { root.appendingPathComponent("logs", isDirectory: true) }
 
     public init(root: URL = AppPaths.defaultRoot()) {
         self.root = root
+    }
+
+    /// Group edits and imports can come from multiple CLI processes or the app.
+    /// Lock the directory because an atomic save replaces the file itself.
+    package func withWriteLock<T>(_ change: () throws -> T) throws -> T {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let fd = open(root.path, O_RDONLY | O_DIRECTORY | O_EXLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        return try change()
     }
 
     public static func defaultRoot() -> URL {

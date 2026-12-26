@@ -13,6 +13,7 @@ import Darwin
 public enum RuntimeError: LocalizedError {
     case alreadyRunning
     case notRunning
+    case externalProcessChanged
     case failedToStart(String)
 
     public var errorDescription: String? {
@@ -21,28 +22,30 @@ public enum RuntimeError: LocalizedError {
             return "Project is already running."
         case .notRunning:
             return "Project is not running."
+        case .externalProcessChanged:
+            return "The external process could no longer be verified. No process was stopped."
         case .failedToStart(let message):
             return "Failed to start process: \(message)"
         }
     }
 }
 
-private struct ManagedProcess {
-    let process: Process
-    let stdout: Pipe
-    let stderr: Pipe
-}
-
 public actor RuntimeService: RuntimeManaging {
     private let stateStore: RuntimeStateStore
     private let logs: LogService
 
-    private var states: [UUID: RuntimeState]
-    private var processes: [UUID: ManagedProcess] = [:]
-    private var logContinuations: [UUID: [UUID: AsyncStream<String>.Continuation]] = [:]
+    private var states: [UUID: RuntimeState] {
+        didSet {
+            guard states != oldValue else { return }
+            for subscriber in stateSubscribers.values {
+                subscriber.yield(states)
+            }
+        }
+    }
+    private var stateSubscribers: [UUID: AsyncStream<[UUID: RuntimeState]>.Continuation] = [:]
+    private var processes: [UUID: Process] = [:]
     private var expectedStops: Set<UUID> = []
     private var pollTask: Task<Void, Never>?
-    private var pollingStarted = false
 
     // External process detection backoff
     private var externalScanInterval: TimeInterval = 8
@@ -77,18 +80,6 @@ public actor RuntimeService: RuntimeManaging {
         process.standardOutput = stdout
         process.standardError = stderr
 
-        stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-            Task { await self?.appendLog(projectId: project.id, message: text) }
-        }
-
-        stderr.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-            Task { await self?.appendLog(projectId: project.id, message: text) }
-        }
-
         process.terminationHandler = { [weak self] proc in
             Task {
                 await self?.handleTermination(projectId: project.id, exitCode: proc.terminationStatus)
@@ -98,13 +89,15 @@ public actor RuntimeService: RuntimeManaging {
         do {
             try process.run()
         } catch {
-            stdout.fileHandleForReading.readabilityHandler = nil
-            stderr.fileHandleForReading.readabilityHandler = nil
             try await setState(RuntimeState(projectId: project.id, status: .failed, pid: nil, startedAt: Date(), exitCode: nil, lastError: error.localizedDescription))
             throw RuntimeError.failedToStart(error.localizedDescription)
         }
 
-        processes[project.id] = ManagedProcess(process: process, stdout: stdout, stderr: stderr)
+        processes[project.id] = process
+        // Read through EOF, including output still in the pipes after the process exits.
+        for pipe in [stdout, stderr] {
+            Task { [logs] in await logs.capture(pipe.fileHandleForReading, projectId: project.id) }
+        }
         try await setState(RuntimeState(projectId: project.id, status: .running, pid: process.processIdentifier, startedAt: Date(), exitCode: nil, lastError: nil, ownedByCLIManager: true))
     }
 
@@ -112,15 +105,24 @@ public actor RuntimeService: RuntimeManaging {
         guard let state = states[projectId], state.status == .running || state.status == .starting else {
             throw RuntimeError.notRunning
         }
-        expectedStops.insert(projectId)
         guard let pid = state.pid else {
             try await setState(RuntimeState(projectId: projectId, status: .stopped))
             return
         }
 
+        // The project, the set of candidates or the PID itself may have changed since the scan.
+        if state.startedExternally {
+            let match = ExternalProcess.find(for: storedProjects(), excluding: [])[projectId]
+            guard let match, match.pid == pid, match.startedAt == state.startedAt else {
+                try await setState(RuntimeState(projectId: projectId))
+                resetExternalScanInterval()
+                throw RuntimeError.externalProcessChanged
+            }
+        }
+        if processes[projectId] != nil { expectedStops.insert(projectId) }
         try ProcessTreeKiller.terminateTree(rootPID: pid, graceSeconds: 3)
         try await setState(RuntimeState(projectId: projectId, status: .stopped, pid: nil, startedAt: state.startedAt, exitCode: nil, lastError: nil))
-        cleanupProject(projectId)
+        processes.removeValue(forKey: projectId)
     }
 
     public func state(projectId: UUID) async -> RuntimeState {
@@ -131,11 +133,33 @@ public actor RuntimeService: RuntimeManaging {
         states
     }
 
+    public func stateUpdates() -> AsyncStream<[UUID: RuntimeState]> {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream.makeStream(
+            of: [UUID: RuntimeState].self, bufferingPolicy: .bufferingNewest(1)
+        )
+        continuation.onTermination = { [weak self] _ in
+            Task { await self?.removeStateSubscriber(id) }
+        }
+        stateSubscribers[id] = continuation
+        continuation.yield(states)
+        return stream
+    }
+
+    private func removeStateSubscriber(_ id: UUID) {
+        stateSubscribers.removeValue(forKey: id)
+    }
+
     public func startMonitoring() {
-        guard !pollingStarted else { return }
-        pollingStarted = true
+        guard pollTask == nil else { return }
         pollTask = Task { [weak self] in
-            await self?.pollLoop()
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .seconds(2))
+                } catch { return }
+                guard let self else { return }
+                await self.poll()
+            }
         }
     }
 
@@ -146,111 +170,63 @@ public actor RuntimeService: RuntimeManaging {
     }
 
     public func detectExternalProcesses(projects: [Project]) async -> Bool {
-        return await scanForExternalProcesses(projects: projects)
+        let found = scanForExternalProcesses(projects: projects)
+        refreshListeningPorts()
+        return found
     }
 
-    private func scanForExternalProcesses(projects: [Project]) async -> Bool {
-        var found = false
-
-        for project in projects {
-            let current = states[project.id] ?? RuntimeState(projectId: project.id)
-            guard current.status == .stopped else { continue }
-
-            guard let pid = findExternalPID(for: project) else { continue }
-
-            // Verify the PID actually belongs to a running process
-            guard kill(pid, 0) == 0 else { continue }
-
-            states[project.id] = RuntimeState(
-                projectId: project.id,
-                status: .running,
-                pid: pid,
-                startedAt: Date(),
-                startedExternally: true
-            )
-            found = true
+    private func scanForExternalProcesses(projects: [Project]) -> Bool {
+        let eligible = projects.filter { project in
+            guard let current = states[project.id] else { return true }
+            return current.status == .stopped || current.status == .failed || current.startedExternally
         }
-
-        if found {
+        let scanning = Set(eligible.map(\.id))
+        let reserved = Set(states.values.compactMap { scanning.contains($0.projectId) ? nil : $0.pid })
+        let matches = ExternalProcess.find(for: eligible, excluding: reserved)
+        var updated = states
+        var found = false
+        for project in eligible {
+            if let match = matches[project.id] {
+                // Keep the live ports of an unchanged external process between scans.
+                if let previous = states[project.id], previous.startedExternally,
+                   previous.pid == match.pid, previous.startedAt == match.startedAt { continue }
+                updated[project.id] = RuntimeState(projectId: project.id, status: .running, pid: match.pid,
+                                                   startedAt: match.startedAt, startedExternally: true)
+                found = true
+            } else if states[project.id]?.startedExternally == true {
+                updated[project.id] = RuntimeState(projectId: project.id)
+            }
+        }
+        if updated != states {
+            states = updated
             try? stateStore.saveStates(states)
         }
         return found
     }
 
-    private func findExternalPID(for project: Project) -> Int32? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/ps")
-        process.arguments = ["-eo", "pid=,args="]
-
-        let output = Pipe()
-        let errorPipe = Pipe()
-        process.standardOutput = output
-        process.standardError = errorPipe
-
-        do {
-            try process.run()
-        } catch {
-            return nil
-        }
-
-        // Read data before waiting to avoid pipe-buffer deadlock
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard let raw = String(data: data, encoding: .utf8) else {
-            return nil
-        }
-
-        let projectPath = project.path
-        var candidatePID: Int32?
-
-        for line in raw.split(separator: "\n") {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard let firstSpace = trimmed.firstIndex(of: " ") else { continue }
-            let pidStr = String(trimmed[..<firstSpace])
-            guard let pid = Int32(pidStr), pid > 1 else { continue }
-
-            let fullArgs = String(trimmed[trimmed.index(after: firstSpace)...])
-
-            guard pid != ProcessInfo.processInfo.processIdentifier else { continue }
-
-            if fullArgs.contains(projectPath) {
-                if candidatePID == nil || pid < candidatePID! {
-                    candidatePID = pid
-                }
-            }
-        }
-
-        if let pid = candidatePID {
-            if kill(pid, 0) == 0 {
-                return pid
-            }
-        }
-        return nil
+    public func subscribeLogs(projectId: UUID) async -> AsyncStream<String> {
+        await logs.subscribeLogs(projectId: projectId)
     }
 
-    public func subscribeLogs(projectId: UUID) async -> AsyncStream<String> {
-        let buffer = await logs.recent(projectId: projectId)
+    /// A bounded view of this project's output, starting with its saved history.
+    public func logSnapshots(projectId: UUID) async -> AsyncStream<LogSnapshot> {
+        await logs.logSnapshots(projectId: projectId)
+    }
 
-        return AsyncStream { continuation in
-            let token = UUID()
-            Task {
-                self.addContinuation(projectId: projectId, token: token, continuation: continuation)
-                buffer.forEach { continuation.yield($0) }
-            }
-
-            continuation.onTermination = { _ in
-                Task { await self.removeContinuation(projectId: projectId, token: token) }
-            }
-        }
+    public nonisolated func logFileURL(projectId: UUID) -> URL {
+        logs.fileURL(projectId)
     }
 
     public func reconcilePersistedStates() async {
-        for (projectId, state) in states {
-            guard let pid = state.pid else { continue }
-            if kill(pid, 0) != 0 {
-                states[projectId] = RuntimeState(projectId: projectId, status: .stopped, pid: nil, startedAt: state.startedAt, exitCode: state.exitCode, lastError: state.lastError)
-            }
+        // Older versions treated a path anywhere in the command line as a match.
+        // Re-discover external processes from the current project definitions.
+        let hadExternal = states.values.contains { $0.startedExternally }
+        for (projectId, state) in states where state.startedExternally || (state.pid != nil && !isCurrentProcess(state)) {
+            states[projectId] = RuntimeState(projectId: projectId, status: .stopped, startedAt: state.startedAt,
+                                             exitCode: state.exitCode, lastError: state.lastError)
         }
+        if hadExternal { _ = scanForExternalProcesses(projects: storedProjects()) }
+        refreshListeningPorts()
         try? stateStore.saveStates(states)
     }
 
@@ -259,59 +235,68 @@ public actor RuntimeService: RuntimeManaging {
         await logs.loadFromDisk(projectIds: projectIds)
     }
 
-    private func pollLoop() async {
-        while !Task.isCancelled {
-            do {
-                try await Task.sleep(nanoseconds: 2_000_000_000)
+    private func storedProjects() -> [Project] {
+        guard let store = stateStore as? JSONRuntimeStateStore else { return [] }
+        let paths = AppPaths(root: store.fileURL.deletingLastPathComponent())
+        return (try? JSONProjectRepository(fileURL: paths.projectsFile).loadProjects()) ?? []
+    }
 
-                // Layer 1: always check running/starting processes (lightweight)
-                await refreshRunningStates()
-
-                // Layer 2: external process detection with exponential backoff
-                // Read projects from disk so the auto-scan always has fresh project list
-                if let stateStoreURL = (stateStore as? JSONRuntimeStateStore)?.fileURL {
-                    let projectsURL = stateStoreURL.deletingLastPathComponent().appendingPathComponent("projects.json")
-                    var projects: [Project] = []
-                    if let data = try? Data(contentsOf: projectsURL),
-                       let decoded = try? JSONDecoder().decode([Project].self, from: data) {
-                        projects = decoded
-                    }
-                    if !projects.isEmpty {
-                        let now = Date()
-                        if now.timeIntervalSince(lastExternalScanTime) >= externalScanInterval {
-                            lastExternalScanTime = now
-                            let found = await scanForExternalProcesses(projects: projects)
-                            if found {
-                                externalScanInterval = 8
-                                consecutiveNoFindings = 0
-                            } else {
-                                consecutiveNoFindings += 1
-                                externalScanInterval = min(8 * pow(2.0, Double(consecutiveNoFindings)), 120)
-                            }
-                        }
-                    }
-                }
-            } catch {
-                return
-            }
+    private func poll() {
+        refreshRunningStates()
+        // Servers can bind or release a port long after the process starts.
+        defer { refreshListeningPorts() }
+        let now = Date()
+        guard now.timeIntervalSince(lastExternalScanTime) >= externalScanInterval else { return }
+        let projects = storedProjects()
+        guard !projects.isEmpty else { return }
+        lastExternalScanTime = now
+        if scanForExternalProcesses(projects: projects) {
+            externalScanInterval = 8
+            consecutiveNoFindings = 0
+        } else {
+            consecutiveNoFindings += 1
+            externalScanInterval = min(8 * pow(2.0, Double(consecutiveNoFindings)), 120)
         }
     }
 
-    private func refreshRunningStates() async {
+    private func refreshListeningPorts() {
+        var updated = states
+        for (id, state) in states where state.status == .running {
+            guard let pid = state.pid else { continue }
+            let ports = ListeningPorts.scan(rootPID: pid)
+            if ports != state.listeningPorts { updated[id]?.listeningPorts = ports }
+        }
+        if updated != states { states = updated }
+    }
+
+    private func isCurrentProcess(_ state: RuntimeState) -> Bool {
+        guard let pid = state.pid, pid > 1 else { return false }
+        if state.startedExternally {
+            guard let startedAt = state.startedAt else { return false }
+            return ExternalProcess.startTime(pid: pid) == startedAt
+        }
+        // Managed launches record the time just after run(). A newer PID owner
+        // must not donate its listeners to a project restored from disk.
+        if let startedAt = state.startedAt, let actual = ExternalProcess.startTime(pid: pid) {
+            return actual <= startedAt
+        }
+        return kill(pid, 0) == 0
+    }
+
+    private func refreshRunningStates() {
         var changed = false
         for (projectId, state) in states where state.status == .running || state.status == .starting {
-            guard let pid = state.pid else { continue }
-            if kill(pid, 0) != 0 {
+            if state.pid != nil && !isCurrentProcess(state) {
                 states[projectId] = RuntimeState(projectId: projectId, status: .stopped, pid: nil, startedAt: state.startedAt, exitCode: state.exitCode, lastError: state.lastError)
-                cleanupProject(projectId)
+                processes.removeValue(forKey: projectId)
                 changed = true
             }
         }
         if changed {
             // A known process died — reset backoff in case it gets restarted externally
             resetExternalScanInterval()
+            try? stateStore.saveStates(states)
         }
-        try? stateStore.saveStates(states)
     }
 
     private func handleTermination(projectId: UUID, exitCode: Int32) async {
@@ -321,103 +306,14 @@ public actor RuntimeService: RuntimeManaging {
         let errorMessage: String? = status == .failed ? "Process exited with code \(exitCode)" : nil
         states[projectId] = RuntimeState(projectId: projectId, status: status, pid: nil, startedAt: prior.startedAt, exitCode: exitCode, lastError: errorMessage)
         try? stateStore.saveStates(states)
-        cleanupProject(projectId)
+        processes.removeValue(forKey: projectId)
         // Reset backoff — process may be restarted externally
         resetExternalScanInterval()
-    }
-
-    private func cleanupProject(_ projectId: UUID) {
-        if let managed = processes[projectId] {
-            managed.stdout.fileHandleForReading.readabilityHandler = nil
-            managed.stderr.fileHandleForReading.readabilityHandler = nil
-            processes.removeValue(forKey: projectId)
-        }
-    }
-
-    private func appendLog(projectId: UUID, message: String) async {
-        await logs.append(projectId: projectId, message: message)
-        let continuations = logContinuations[projectId] ?? [:]
-        continuations.values.forEach { $0.yield(message) }
-    }
-
-    private func addContinuation(projectId: UUID, token: UUID, continuation: AsyncStream<String>.Continuation) {
-        var items = logContinuations[projectId] ?? [:]
-        items[token] = continuation
-        logContinuations[projectId] = items
-    }
-
-    private func removeContinuation(projectId: UUID, token: UUID) {
-        guard var items = logContinuations[projectId] else { return }
-        items.removeValue(forKey: token)
-        if items.isEmpty {
-            logContinuations.removeValue(forKey: projectId)
-        } else {
-            logContinuations[projectId] = items
-        }
     }
 
     private func setState(_ state: RuntimeState) async throws {
         states[state.projectId] = state
         try stateStore.saveStates(states)
-    }
-}
-
-public actor LogService {
-    private let logsDirectory: URL
-    private let fileManager: FileManager
-    private let maxBufferedLines: Int
-    private var ring: [UUID: [String]] = [:]
-
-    public init(logsDirectory: URL, fileManager: FileManager = .default, maxBufferedLines: Int = 500) {
-        self.logsDirectory = logsDirectory
-        self.fileManager = fileManager
-        self.maxBufferedLines = maxBufferedLines
-    }
-
-    public func append(projectId: UUID, message: String) {
-        var lines = ring[projectId] ?? []
-        let chunks = message.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        for line in chunks where !line.isEmpty {
-            lines.append(line)
-        }
-        if lines.count > maxBufferedLines {
-            lines.removeFirst(lines.count - maxBufferedLines)
-        }
-        ring[projectId] = lines
-
-        do {
-            try fileManager.createDirectory(at: logsDirectory, withIntermediateDirectories: true)
-            let file = logsDirectory.appendingPathComponent("\(projectId.uuidString).log")
-            if !fileManager.fileExists(atPath: file.path) {
-                fileManager.createFile(atPath: file.path, contents: nil)
-            }
-            guard let data = message.data(using: .utf8) else { return }
-            let handle = try FileHandle(forWritingTo: file)
-            try handle.seekToEnd()
-            try handle.write(contentsOf: data)
-            try handle.close()
-        } catch {
-            // Ignore log write failures in MVP.
-        }
-    }
-
-    public func recent(projectId: UUID) -> [String] {
-        ring[projectId] ?? []
-    }
-
-    /// Restore the ring buffer from the on-disk log file after an app restart.
-    public func loadFromDisk(projectIds: [UUID]) async {
-        for projectId in projectIds {
-            guard ring[projectId] == nil else { continue }
-            let file = logsDirectory.appendingPathComponent("\(projectId.uuidString).log")
-            guard fileManager.fileExists(atPath: file.path),
-                  let raw = try? String(contentsOf: file, encoding: .utf8) else { continue }
-
-            let lines = raw.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-                .filter { !$0.isEmpty }
-            let tail = lines.suffix(maxBufferedLines)
-            ring[projectId] = Array(tail)
-        }
     }
 }
 
@@ -444,9 +340,8 @@ public enum ProcessTreeKiller {
         process.standardOutput = output
         process.standardError = Pipe()
         try process.run()
-        process.waitUntilExit()
-
         let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
         guard let raw = String(data: data, encoding: .utf8) else {
             return [rootPID]
         }

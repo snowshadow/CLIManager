@@ -1,73 +1,47 @@
 ---
 name: climanager-register-project
-description: Register a local command-line app as a CLIManager project by inferring or accepting a start command, then writing the project entry into CLIManager's projects.json. Use when the user asks to add/import/register a CLI app, coding project, local tool, or repo into CLIManager.
+description: Register local projects in CLIManager with automatic discovery of startup commands, listening ports and web pages. Use also to list, create, rename or remove CLIManager groups, move projects in bulk or ungroup them.
 ---
 
-# CLIManager Project Registration
+# CLIManager
 
-Use this skill when the user wants an AI agent to add a local CLI app into CLIManager without opening the app and filling the form manually.
+Use this skill's `scripts/register_project.sh` for both registration and grouping. Resolve the script relative to this SKILL.md. Run commands sequentially and check their JSON results. Use `--dry-run` for previews. Do not edit the data files directly.
 
-## What this skill does
+## Register a project
 
-- Validates that the target path exists and is a directory
-- Determines a project name and start command
-- Calls CLIManager's official CLI import interface
-- Data is always written to the central `~/Library/Application Support/CLIManager/projects.json`
+1. Resolve the project directory and the requested launch mode. Use the user's command or the project's documented command first. Otherwise prefer a package's dev script, then start (respect the package manager), Makefile dev/run, Cargo, Swift, Go, Deno or a Python entry point. Ask when choosing between launch modes would change the requested service.
+2. **Discover network settings on every registration**, even when the user supplied the entire command. Follow that command through the selected script or subcommand to its actual server configuration. Read only the relevant settings. Do not start the service, source shell files or print secrets to discover them.
+3. Include all confirmed settings in the same import. Keep the launch command intact. Use `--group` only when the user specified a destination. A new import can create its group.
 
-## Inputs to gather
+### How to find the ports and page
 
-Collect or infer these values:
+- Honor explicit user settings. Otherwise resolve effective values in the order the application applies them, including command flags, environment overrides, package scripts and code defaults. Check the selected mode's README, startup message or HTML routes for the browser entry. A command like `python listener.py dashboard` may define its port in the dashboard argument parser and its page in another module.
+- Pass one `--port` per distinct stable TCP listening port (1–65535). For containers use published host ports. Exclude outbound dependencies, proxy targets, unrelated services and ports from other launch modes. Omit port 0, dynamically allocated values and unresolved conflicts. Treat a port from a single run as evidence only when the configuration confirms it.
+- Pass one `--url` for the confirmed human-facing HTTP(S) page. Preserve its scheme, effective port and path, including a non-root base like `/catalog/`. For a wildcard local bind use a reachable loopback address. Keep API-only, MCP, health, WebSocket and database listeners port-only. Never include credentials, tokens or signed links. If the page is unclear, keep the confirmed ports and omit the URL.
+- Missing optional information should not block registration. Report what was found and which settings were left unset.
 
-- `path`: absolute path to the CLI project directory
-- `name`: optional; default to the directory name when not provided
-- `command`: optional; only if it cannot be inferred confidently
-
-If the start command is ambiguous, stop and ask the user instead of guessing.
-
-## Command inference rules
-
-Prefer deterministic signals in this order:
-
-1. Existing repo docs or user instruction that explicitly name the command
-2. `package.json`
-   - If `pnpm-lock.yaml` exists, use `pnpm` prefix, otherwise `npm run`
-   - `scripts.dev` → preferred (`pnpm dev` / `npm run dev`)
-   - `scripts.start` → fallback when `dev` is absent (`pnpm start` / `npm start`)
-3. `Makefile`
-   - target `dev` → `make dev`
-   - target `run` → `make run`
-4. `Cargo.toml` → `cargo run`
-5. `Package.swift` → `swift run`
-6. `go.mod` → `go run .`
-7. `deno.json` or `deno.jsonc`
-   - task `dev` → `deno task dev`
-   - task `start` → `deno task start`
-8. `main.py` → `python main.py`
-
-Only ask the user to choose when no single rule can pick a command (e.g., a Makefile with both `dev` and `run` targets).
-
-## Registration workflow
-
-1. Inspect the target directory to infer the command if needed.
-2. Run the bundled script:
+In this example a single command starts a web UI and an API. Replace all example values with the project’s own.
 
 ```bash
-./scripts/register_project.sh --path /absolute/project/path --name "Project Name" --command "swift run"
+./scripts/register_project.sh --path "/absolute/path" --name "Console" --command "npm run dev" \
+  --port 3000 --port 8000 --url "http://localhost:3000/admin/" --group "Tools"
 ```
 
-3. If the script reports the project already exists, return that result instead of rewriting.
-4. Tell the user which entry was added and where it was written.
+Check the returned project, including `network.ports` and `network.webURL` when applicable. A duplicate path and command returns `unchanged` and preserves the saved record. Use a separate group move if the user requested one. Do not claim inferred values were saved on an unchanged import.
 
-## Script behavior
+## Organize projects
 
-The bundled script:
+Start with `group list` to see groups and project IDs. Match the user's selection against the inventory. Use the returned project UUIDs for batch moves, especially for duplicate names. If the intended projects are ambiguous, clarify before changing them. Do not infer permission to reorganize unrelated projects.
 
-- Invokes `CLIManagerCLI import`
-- Uses `swift run --package-path ... CLIManagerCLI -- import ...`
-- Supports `CLIMANAGER_PACKAGE_PATH` when the CLIManager repo is not adjacent to the skill
-- Use `--dry-run` when you only need to preview the inferred registration payload
+```bash
+./scripts/register_project.sh group list
+./scripts/register_project.sh group create "Tools" "Project A" "Project B" --dry-run
+./scripts/register_project.sh group move "Tools" "Project A" "Project B" --dry-run
+./scripts/register_project.sh group rename "Tools" "Local tools"
+./scripts/register_project.sh group ungroup "Project A" "Project B"
+./scripts/register_project.sh group remove "Local tools"
+```
 
-## Notes
+Use one command per destination. Choose `create` with all selected projects for a new group, or `move` for an existing group. To create an empty group omit the projects. Preview inferred batches and check the selection before applying the same move without `--dry-run`. For a preview-only request, make no writes. Removing a group leaves its projects ungrouped and running processes alone. Verify membership with `group list` and summarize the results.
 
-- CLIManager treats `path + startCommand` as the uniqueness key.
-- The CLI writes to `~/Library/Application Support/CLIManager/projects.json` by default.
+The script uses the official CLI. Set `CLIMANAGER_CLI_PATH` for a specific executable or `CLIMANAGER_PACKAGE_PATH` for a source checkout. If an older CLI rejects a requested option, use a compatible build or report the issue. Do not silently drop the option.

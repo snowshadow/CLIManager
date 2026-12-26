@@ -13,9 +13,12 @@ public final class ProjectService {
         try repository.loadProjects().sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
-    public func addProject(name: String, path: String, startCommand: String) throws -> Project {
+    public func addProject(name: String, path: String, startCommand: String, network: ProjectNetwork? = nil) throws -> Project {
         var projects = try repository.loadProjects()
-        let project = Project(name: name.trimmingCharacters(in: .whitespacesAndNewlines), path: path, startCommand: startCommand.trimmingCharacters(in: .whitespacesAndNewlines))
+        let project = Project(
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines), path: path,
+            startCommand: startCommand.trimmingCharacters(in: .whitespacesAndNewlines), network: network
+        )
         try validator.validate(name: project.name, path: project.path, startCommand: project.startCommand, in: projects, excludingId: nil)
         projects.append(project)
         try repository.saveProjects(projects)

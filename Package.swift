@@ -4,7 +4,7 @@ import PackageDescription
 let package = Package(
     name: "CLIManager",
     platforms: [
-        .macOS(.v13)
+        .macOS(.v14)
     ],
     products: [
         .library(name: "CLIManagerCore", targets: ["CLIManagerCore"]),
@@ -32,6 +32,14 @@ let package = Package(
         .testTarget(
             name: "CLIManagerCoreTests",
             dependencies: ["CLIManagerCore"]
+        ),
+        .testTarget(
+            name: "CLIManagerCLITests",
+            dependencies: ["CLIManagerCLI", "CLIManagerCore"]
+        ),
+        .testTarget(
+            name: "CLIManagerAppTests",
+            dependencies: ["CLIManagerApp", "CLIManagerCore"]
         )
     ]
 )

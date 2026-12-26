@@ -18,55 +18,36 @@ struct ContentView: View {
 
     var body: some View {
         NavigationSplitView {
-            List(model.projects, selection: Binding(get: {
-                model.selectedProjectID
-            }, set: { newValue in
-                model.select(projectID: newValue)
-            })) { project in
-                HStack {
-                    VStack(alignment: .leading) {
-                        Text(project.name).font(.headline)
-                        Text(project.path).font(.caption).foregroundStyle(.secondary)
+            ProjectSidebar(model: model) { activeSheet = EditorSheet(project: $0) }
+                .navigationTitle("Projects")
+                .toolbar {
+                    ToolbarItem {
+                        Button {
+                            activeSheet = EditorSheet(project: nil)
+                        } label: {
+                            Label("Add", systemImage: "plus")
+                        }
                     }
-                    Spacer()
-                    statusBadge(for: model.states[project.id] ?? RuntimeState(projectId: project.id))
-                }
-                .tag(project.id)
-                .contextMenu {
-                    Button("Edit") { activeSheet = EditorSheet(project: project) }
-                    Button("Delete", role: .destructive) {
-                        Task { await model.delete(projectID: project.id) }
+                    ToolbarItem {
+                        Button {
+                            Task { await model.forceExternalScan() }
+                        } label: {
+                            Label("Refresh", systemImage: "arrow.clockwise")
+                        }
+                        .help("Refresh project list and scan for externally running processes")
                     }
-                }
-            }
-            .navigationTitle("Projects")
-            .toolbar {
-                ToolbarItem {
-                    Button {
-                        activeSheet = EditorSheet(project: nil)
-                    } label: {
-                        Label("Add", systemImage: "plus")
+                    ToolbarItem {
+                        Button {
+                            showingAutomationGuide = true
+                        } label: {
+                            Label("Automation", systemImage: "terminal")
+                        }
                     }
                 }
-                ToolbarItem {
-                    Button {
-                        Task { await model.forceExternalScan() }
-                    } label: {
-                        Label("Refresh", systemImage: "arrow.clockwise")
-                    }
-                    .help("Refresh project list and scan for externally running processes")
-                }
-                ToolbarItem {
-                    Button {
-                        showingAutomationGuide = true
-                    } label: {
-                        Label("Automation", systemImage: "terminal")
-                    }
-                }
-            }
         } detail: {
             if let project = model.projects.first(where: { $0.id == model.selectedProjectID }) {
                 projectDetail(project)
+                    .navigationTitle("CLIManager")
             } else {
                 VStack(spacing: 12) {
                     Image(systemName: "hammer")
@@ -84,21 +65,21 @@ struct ContentView: View {
             }
         }
         .sheet(item: $activeSheet) { sheet in
-            ProjectEditorView(existing: sheet.project, onCancel: {
-                activeSheet = nil
-            }, onSave: { name, path, command in
+            ProjectEditorView(
+                existing: sheet.project, groups: model.projectGroups,
+                listeningPorts: sheet.project.flatMap { model.states[$0.id]?.listeningPorts } ?? [],
+                onCancel: { activeSheet = nil }
+            ) { project, groupID, groupChanged in
                 Task {
-                    if var updated = sheet.project {
-                        updated.name = name
-                        updated.path = path
-                        updated.startCommand = command
-                        await model.updateProject(updated)
+                    if sheet.project != nil {
+                        await model.updateProject(project, groupID: groupID, groupChanged: groupChanged)
                     } else {
-                        await model.createProject(name: name, path: path, command: command)
+                        await model.createProject(name: project.name, path: project.path, command: project.startCommand,
+                                                  network: project.network, groupID: groupID)
                     }
                     activeSheet = nil
                 }
-            })
+            }
         }
         .sheet(isPresented: $showingAutomationGuide) {
             AutomationGuideView()
@@ -117,89 +98,127 @@ struct ContentView: View {
         })
     }
 
-    @ViewBuilder
-    private func statusBadge(for state: RuntimeState) -> some View {
-        let label: String = {
-            if state.startedExternally {
-                return state.ownedByCLIManager ? "running" : "running (external)"
-            }
-            switch state.status {
-            case .running: return "running"
-            case .starting: return "starting"
-            case .failed: return "failed"
-            case .stopped: return "stopped"
-            }
-        }()
-        HStack(spacing: 4) {
-            if state.startedExternally && !state.ownedByCLIManager {
-                Image(systemName: "antenna.radiowaves.left.and.right")
-                    .font(.system(size: 9))
-            }
-            Text(label).font(.caption)
-        }
-        .padding(4)
-        .background(background(for: state))
-        .clipShape(RoundedRectangle(cornerRadius: 4))
-    }
-
-    private func background(for state: RuntimeState) -> Color {
-        switch state.status {
-        case .running:
-            if state.startedExternally && !state.ownedByCLIManager { return .blue.opacity(0.2) }
-            return .green.opacity(0.2)
-        case .starting: return .yellow.opacity(0.3)
-        case .failed: return .red.opacity(0.2)
-        case .stopped: return .gray.opacity(0.2)
-        }
-    }
-
     private func projectDetail(_ project: Project) -> some View {
         let state = model.states[project.id] ?? RuntimeState(projectId: project.id)
+        let external = state.startedExternally && !state.ownedByCLIManager
 
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                VStack(alignment: .leading) {
-                    Text(project.name).font(.title2.bold())
-                    Text(project.path).font(.subheadline).foregroundStyle(.secondary)
-                    Text(project.startCommand).font(.caption).foregroundStyle(.secondary)
-                    if state.startedExternally && !state.ownedByCLIManager {
-                        HStack(spacing: 4) {
-                            Image(systemName: "antenna.radiowaves.left.and.right")
-                                .font(.system(size: 10))
-                            Text("Process started externally — logs from this session are unavailable.")
-                                .font(.caption)
+        return VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 16) {
+                    Text(project.name)
+                        .font(.title2.bold())
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(project.name)
+                    Button {
+                        activeSheet = EditorSheet(project: project)
+                    } label: {
+                        Label("Edit Project", systemImage: "pencil").labelStyle(.iconOnly)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Edit project, ports and web page")
+                    Spacer(minLength: 0)
+                    ProjectStatus(state: state)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                    if state.status == .running || state.status == .starting {
+                        Button {
+                            Task { await model.stop(projectID: project.id) }
+                        } label: {
+                            Label("Stop", systemImage: "stop.fill").frame(minWidth: 64)
                         }
-                        .foregroundStyle(.blue)
-                        .padding(.top, 2)
+                    } else {
+                        Button {
+                            Task { await model.start(project: project) }
+                        } label: {
+                            Label("Start", systemImage: "play.fill").frame(minWidth: 64)
+                        }
+                        .buttonStyle(.borderedProminent)
                     }
                 }
-                Spacer()
-                if state.status == .running || state.status == .starting {
-                    Button("Stop") {
-                        Task { await model.stop(projectID: project.id) }
-                    }
-                } else {
-                    Button("Start") {
-                        Task { await model.start(project: project) }
-                    }
+                .controlSize(.large)
+                .labelStyle(.titleAndIcon)
+                Label(project.path, systemImage: "folder")
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(project.path)
+                    .textSelection(.enabled)
+                Label {
+                    Text(project.startCommand).font(.callout.monospaced())
+                } icon: {
+                    Image(systemName: "terminal").foregroundStyle(.secondary)
+                }
+                .lineLimit(2)
+                .truncationMode(.middle)
+                .help(project.startCommand)
+                .textSelection(.enabled)
+                networkDetails(project, state: state)
+                if external {
+                    Text("This process started externally. Only previous sessions’ logs are available.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                 }
             }
+            .padding(16)
+            Divider()
+            LogPane(model: model, projectID: project.id)
+                .id(project.id)
+        }
+    }
 
-            GroupBox("Logs") {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 2) {
-                        ForEach(Array(model.selectedLogs.enumerated()), id: \.offset) { _, line in
-                            Text(line)
-                                .font(.system(size: 12, weight: .regular, design: .monospaced))
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+    @ViewBuilder
+    private func networkDetails(_ project: Project, state: RuntimeState) -> some View {
+        let registered = project.network?.registeredPorts ?? []
+        let listening = state.listeningPorts
+        if project.network != nil || !listening.isEmpty {
+            HStack(spacing: 16) {
+                Label {
+                    HStack(spacing: 14) {
+                        if !registered.isEmpty { portList("Registered", registered) }
+                        if state.status == .running { portList("Listening", listening) }
+                        if registered.isEmpty, state.status != .running, let page = project.network?.webURL {
+                            Text(page).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                         }
                     }
+                } icon: {
+                    Image(systemName: "network").foregroundStyle(.secondary)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Spacer(minLength: 0)
+                if let url = project.network?.browserURL {
+                    Button {
+                        model.openWebPage(for: project)
+                    } label: {
+                        Label("Open in Browser", systemImage: "arrow.up.right.square")
+                    }
+                    .fixedSize()
+                    .disabled(model.browserURL(for: project) == nil)
+                    .help(browserHelp(project, url: url, state: state))
+                }
             }
         }
-        .padding(16)
+    }
+
+    private func browserHelp(_ project: Project, url: URL, state: RuntimeState) -> String {
+        if state.status != .running { return "Start this project to open \(url.absoluteString)" }
+        if let port = project.network?.localWebPort, !state.listeningPorts.contains(port) {
+            return "Waiting for this project to listen on port \(port)\n\(url.absoluteString)"
+        }
+        return url.absoluteString
+    }
+
+    private func portList(_ title: LocalizedStringKey, _ ports: [Int]) -> some View {
+        HStack(spacing: 6) {
+            Text(title).foregroundStyle(.secondary)
+            if ports.isEmpty {
+                Text("None detected").foregroundStyle(.secondary)
+            } else {
+                Text(ports.map(String.init).joined(separator: ", "))
+                    .font(.callout.monospacedDigit().weight(.medium))
+                    .textSelection(.enabled)
+            }
+        }
     }
 }
 
@@ -212,7 +231,7 @@ private struct AutomationGuideView: View {
     private let appPaths = AppPaths()
 
     private var importCommand: String {
-        "climanager import --path /absolute/path/to/project"
+        "climanager import --path /absolute/path/to/project --port 3000 --url http://127.0.0.1:3000/"
     }
 
     private var packageCommand: String {

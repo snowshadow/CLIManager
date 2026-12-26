@@ -1,7 +1,7 @@
 interface:
   display_name: "CLIManager Register Project"
-  short_description: "Register a local CLI app in CLIManager"
-  default_prompt: "Use $climanager-register-project to add this local CLI app into CLIManager."
+  short_description: "Register projects with ports and web pages or manage groups"
+  default_prompt: "Use $climanager-register-project to register this project in CLIManager with its listening ports and web page."
 
 policy:
   allow_implicit_invocation: true

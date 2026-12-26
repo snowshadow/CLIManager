@@ -5,6 +5,8 @@ struct CLIArguments {
     let path: String
     let name: String?
     let command: String?
+    let network: ProjectNetwork?
+    let group: String?
     let dryRun: Bool
 }
 
@@ -18,9 +20,12 @@ enum CLIError: LocalizedError {
     case missingValue(String)
     case missingPath
     case unsupportedArgument(String)
+    case message(String)
 
     var errorDescription: String? {
         switch self {
+        case .message(let message):
+            return message
         case .missingSubcommand:
             return "Missing subcommand."
         case .unsupportedSubcommand(let command):
@@ -38,11 +43,14 @@ enum CLIError: LocalizedError {
 func usage() -> String {
     """
     Usage:
-      CLIManagerCLI import --path /absolute/project/path [--name "Project"] [--command "swift run"] [--dry-run]
+      CLIManagerCLI import --path /absolute/project/path [--name "Project"] [--command "swift run"]
+                           [--port 8766]... [--url http://127.0.0.1:8766/] [--group NAME] [--dry-run]
       CLIManagerCLI install-cli [--target /opt/homebrew/bin/climanager]
+    \(groupUsage)
 
     Subcommands:
       import       Register a local CLI project in CLIManager
+      group        List or edit groups and move multiple projects
       install-cli  Install the `climanager` shell command as a symlink
     """
 }
@@ -51,37 +59,41 @@ func parseImportArguments(_ args: ArraySlice<String>) throws -> CLIArguments {
     var path: String?
     var name: String?
     var command: String?
+    var ports: [String] = []
+    var webURL = ""
+    var group: String?
     var dryRun = false
 
-    var index = args.startIndex
-    while index < args.endIndex {
-        let arg = args[index]
+    var arguments = args.makeIterator()
+    func readValue(_ flag: String) throws -> String {
+        guard let value = arguments.next(), !value.hasPrefix("--") else {
+            throw CLIError.missingValue(flag)
+        }
+        if flag != "--name", flag != "--command", value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw CLIError.missingValue(flag)
+        }
+        return value
+    }
+    while let arg = arguments.next() {
         switch arg {
-        case "--path":
-            index = args.index(after: index)
-            guard index < args.endIndex else { throw CLIError.missingValue("--path") }
-            path = args[index]
-        case "--name":
-            index = args.index(after: index)
-            guard index < args.endIndex else { throw CLIError.missingValue("--name") }
-            name = args[index]
-        case "--command":
-            index = args.index(after: index)
-            guard index < args.endIndex else { throw CLIError.missingValue("--command") }
-            command = args[index]
-        case "--dry-run":
-            dryRun = true
+        case "--path": path = try readValue(arg)
+        case "--name": name = try readValue(arg)
+        case "--command": command = try readValue(arg)
+        case "--port": ports.append(try readValue(arg))
+        case "--url": webURL = try readValue(arg)
+        case "--group": group = try readValue(arg)
+        case "--dry-run": dryRun = true
         case "--help", "-h":
             print(usage())
             exit(0)
         default:
             throw CLIError.unsupportedArgument(arg)
         }
-        index = args.index(after: index)
     }
 
     guard let path else { throw CLIError.missingPath }
-    return CLIArguments(path: path, name: name, command: command, dryRun: dryRun)
+    let network = try ProjectNetwork.parse(ports: ports.joined(separator: ","), webURL: webURL)
+    return CLIArguments(path: path, name: name, command: command, network: network, group: group, dryRun: dryRun)
 }
 
 func parseInstallArguments(_ args: ArraySlice<String>) throws -> CLIInstallArguments {
@@ -115,7 +127,7 @@ func normalizedDirectoryURL(_ path: String) -> URL {
     URL(fileURLWithPath: expandPath(path), isDirectory: true).standardizedFileURL
 }
 
-func encodeResult(_ result: ProjectImportResult) throws {
+func encodeResult(_ result: some Encodable) throws {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
     let data = try encoder.encode(result)
@@ -124,16 +136,7 @@ func encodeResult(_ result: ProjectImportResult) throws {
     }
 }
 
-func encodeInstallResult(_ result: CLIInstallResult) throws {
-    let encoder = JSONEncoder()
-    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-    let data = try encoder.encode(result)
-    if let output = String(data: data, encoding: .utf8) {
-        print(output)
-    }
-}
-
-func importProject(args: CLIArguments) throws {
+func importProject(args: CLIArguments, paths: AppPaths = AppPaths()) throws -> ProjectImportResult {
     let projectURL = normalizedDirectoryURL(args.path)
     let normalizedPath = projectURL.path
     let projectName = args.name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
@@ -147,35 +150,45 @@ func importProject(args: CLIArguments) throws {
         return try ProjectCommandInferrer().inferStartCommand(projectDirectory: projectURL)
     }()
 
-    let paths = AppPaths()
-    let repository = JSONProjectRepository(fileURL: paths.projectsFile)
-    let validator = ProjectValidator()
-    let existing = try repository.loadProjects()
+    func register() throws -> ProjectImportResult {
+        let repository = JSONProjectRepository(fileURL: paths.projectsFile)
+        let file = paths.projectsFile.path
+        let existing = try repository.loadProjects()
+        if let duplicate = existing.first(where: { $0.path == normalizedPath && $0.startCommand == command }) {
+            return ProjectImportResult(action: .unchanged, project: duplicate, projectsFile: file)
+        }
 
-    if let duplicate = existing.first(where: { $0.path == normalizedPath && $0.startCommand == command }) {
-        try encodeResult(ProjectImportResult(action: .unchanged, project: duplicate, projectsFile: paths.projectsFile.path))
-        return
+        try ProjectValidator().validate(name: projectName, path: normalizedPath, startCommand: command, in: existing)
+        let project = Project(name: projectName, path: normalizedPath, startCommand: command, network: args.network)
+        var groups: ProjectGroups?
+        var groupName: String?
+        if let name = args.group {
+            var updated = try ProjectGroups.load(from: paths.groupsFile)
+            let id = try updated.named(name)?.id ?? updated.create(name: name)
+            updated.move(project.id, to: id)
+            groupName = updated.named(name)?.name
+            groups = updated
+        }
+        if !args.dryRun {
+            try repository.saveProjects(existing + [project])
+            do {
+                try groups?.save(to: paths.groupsFile)
+            } catch {
+                throw CLIError.message("Project \(project.id) registered. Group assignment failed: \(error.localizedDescription)")
+            }
+        }
+        return ProjectImportResult(action: args.dryRun ? .preview : .created, project: project,
+                                   projectsFile: file, group: groupName)
     }
 
-    try validator.validate(name: projectName, path: normalizedPath, startCommand: command, in: existing, excludingId: nil)
-
-    if args.dryRun {
-        let now = Date()
-        let preview = Project(name: projectName, path: normalizedPath, startCommand: command, createdAt: now, updatedAt: now)
-        try encodeResult(ProjectImportResult(action: .preview, project: preview, projectsFile: paths.projectsFile.path))
-        return
-    }
-
-    let service = ProjectService(repository: repository)
-    let created = try service.addProject(name: projectName, path: normalizedPath, startCommand: command)
-    try encodeResult(ProjectImportResult(action: .created, project: created, projectsFile: paths.projectsFile.path))
+    return try args.dryRun ? register() : paths.withWriteLock(register)
 }
 
 func installCLI(args: CLIInstallArguments) throws {
     let executableURL = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
     let targetURL = args.target.map { URL(fileURLWithPath: expandPath($0)) } ?? CLIInstaller.defaultInstallURL()
     let result = try CLIInstaller().installCLI(linkURL: targetURL, targetExecutableURL: executableURL)
-    try encodeInstallResult(result)
+    try encodeResult(result)
 }
 
 func main() throws {
@@ -186,7 +199,9 @@ func main() throws {
 
     switch subcommand {
     case "import":
-        try importProject(args: try parseImportArguments(args.dropFirst()))
+        try encodeResult(importProject(args: parseImportArguments(args.dropFirst())))
+    case "group":
+        try encodeResult(runGroupCommand(args.dropFirst()))
     case "install-cli":
         try installCLI(args: try parseInstallArguments(args.dropFirst()))
     case "--help", "-h":
